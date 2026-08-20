@@ -1,0 +1,32 @@
+{
+  "manifest_version": 2,
+  "name": "whatsapp-tap",
+  "version": "1.0.0",
+  "description": "Read only observer that forwards whitelisted WhatsApp Web group messages to a local lakehouse ingest endpoint.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "whatsapp-tap@realtimedata.ai",
+      "strict_min_version": "115.0"
+    }
+  },
+  "permissions": [
+    "http://127.0.0.1:8137/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "https://web.whatsapp.com/*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ],
+  "background": {
+    "scripts": [
+      "background.js"
+    ],
+    "persistent": true
+  }
+}
