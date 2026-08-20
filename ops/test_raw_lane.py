@@ -25,6 +25,8 @@ CFG.write_text(json.dumps({
 os.environ["WA_TAP_LAKE_ROOT"] = str(TMP / "lance")
 os.environ["WA_TAP_LAKE"] = str(TMP / "lance" / "Bartholdi")
 os.environ["WA_TAP_CONFIG"] = str(CFG)
+# Live state is operational evidence. A test must never write into it.
+os.environ["WA_TAP_STATE"] = str(TMP / "state")
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "server"))
 import app as srv                                             # noqa: E402

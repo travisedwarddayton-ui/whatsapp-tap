@@ -62,7 +62,12 @@ LAKE = pathlib.Path(os.environ.get("WA_TAP_LAKE", str(LAKE_ROOT / "Bartholdi")))
 TABLE = "whatsapp_live"
 CONFIG = pathlib.Path(os.environ.get(
     "WA_TAP_CONFIG", pathlib.Path.home() / ".config/whatsapp-tap/whitelist.json"))
-STATE = pathlib.Path.home() / ".local/state/whatsapp-tap"
+# Overridable so a test run cannot write into live operational state. It did
+# once: ops/test_raw_lane.py put a synthetic chat title and a fake
+# last_capture entry into the real state dir, which is exactly the kind of
+# artefact that later gets read as evidence.
+STATE = pathlib.Path(os.environ.get(
+    "WA_TAP_STATE", str(pathlib.Path.home() / ".local/state/whatsapp-tap")))
 STATE.mkdir(parents=True, exist_ok=True)
 
 DB_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
