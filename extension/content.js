@@ -1,15 +1,34 @@
 // whatsapp-tap content script.
 //
 // READ ONLY. There is deliberately no code path in this file that sends a
-// message, clicks a control, or writes anything back to WhatsApp. It observes
-// the DOM of a session the user opened themselves and forwards text to a local
-// endpoint. From WhatsApp's side this is an ordinary Web session, which is the
-// entire reason for doing it this way rather than with a protocol library.
+// message, clicks a control, scrolls, or writes anything back to WhatsApp. It
+// observes the DOM of a session the user opened themselves and forwards text to
+// a local endpoint. From WhatsApp's side this is an ordinary Web session, which
+// is the entire reason for doing it this way rather than with a protocol
+// library. Scrolling back through history is done BY THE HUMAN; automating it
+// would be a write and is forbidden.
 
 const POLL_MS = 1500;
-const sent = new Set();          // msg_id -> already forwarded this session
+const OBSERVE_DEBOUNCE_MS = 200;
+
+// msg_id -> prev_msg_id as last forwarded. A row is re-sent when we learn a
+// predecessor we did not know before (it was the top of the rendered window the
+// first time we saw it), because that link is what proves the capture has no
+// holes. Anything else already sent is never sent twice.
+const sentPrev = new Map();
 let lastTitle = "";
 let health = { scans: 0, rowsSeen: 0, forwarded: 0, lastExtractOk: null };
+let topOfChat = false;
+let scrollTop = -1;
+let observer = null;
+let observed = null;
+let pending = null;
+
+// Start of conversation sentinel. WhatsApp renders the encryption notice as the
+// first bubble of a chat once history is loaded all the way back, so seeing it
+// is the DOM's own statement that there is nothing older to fetch. Matched in
+// the languages this account actually renders in.
+const TOP_RE = /end-to-end encrypted|extremo a extremo|bout en bout|Ende-zu-Ende/i;
 
 // ---------------------------------------------------------------------------
 // Selectors. WhatsApp Web ships obfuscated class names that change without
@@ -33,17 +52,22 @@ function chatTitle() {
   return h ? (h.innerText || "").split("\n")[0].trim() : "";
 }
 
-function messageRows() {
+// The message list in DOM order, INCLUDING the nodes between messages: date
+// separators and system notices carry no data-id, and they are what gives an
+// undated media row its day.
+function listNodes() {
   const main = document.querySelector("#main");
-  if (!main) return [];
+  if (!main) return { container: null, nodes: [] };
   // WhatsApp CHANGED the data-id format. It used to be "false_<jid>_<msgid>",
   // which is why the old code filtered on an underscore and on a true_/false_
   // prefix. The live fingerprint reported parts=1 bool=false len=20, i.e. a bare
-  // 20 char message id with no underscores, so that filter rejected all 23 rows.
-  // Take every data-id row and let extract() drop the ones with no text, which
-  // naturally filters date dividers and system notices.
-  return Array.from(main.querySelectorAll("div[data-id]"))
-    .filter((el) => (el.getAttribute("data-id") || "").length > 0);
+  // 20 char message id with no underscores, so that filter rejected all rows.
+  // Take every data-id row and classify afterwards.
+  const first = main.querySelector("div[data-id]");
+  if (!first) return { container: null, nodes: [] };
+  const wrapper = first.closest("div[role='row']") || first;
+  const container = wrapper.parentElement || main;
+  return { container, nodes: Array.from(container.children) };
 }
 
 // "[15:32, 7/28/2026] Travis Dayton: " -> {stamp, author, iso}
@@ -70,7 +94,14 @@ function parsePrePlain(s) {
   return { stamp: s.trim(), author: (author || "").trim(), iso };
 }
 
-function extract(row) {
+// A separator is a short single line with no message id: "TODAY", "YESTERDAY",
+// "8/20/2026", "Monday". Matching on shape rather than on English keeps it
+// working whatever locale the phone renders in.
+function isSeparator(text) {
+  return text.length > 0 && text.length <= 40 && text.indexOf("\n") === -1;
+}
+
+function extract(row, rawText) {
   const id = row.getAttribute("data-id") || "";
   if (!id) return null;
 
@@ -85,14 +116,14 @@ function extract(row) {
     (copyable || row).querySelector("span[dir='ltr'], span[dir='auto']");
   if (textEl) body = (textEl.innerText || "").trim();
   if (!body && copyable) body = (copyable.innerText || "").trim();
-  if (!body) return null;                     // media only, nothing to capture
 
   let quoted = "";
   const q = row.querySelector('[data-testid="quoted-message"]');
   if (q) quoted = (q.innerText || "").replace(/\s+/g, " ").trim().slice(0, 4000);
 
   // Outgoing can no longer be read off the id. WhatsApp marks the bubble with a
-  // message-out / message-in class; fall back to null-ish false if absent.
+  // message-out / message-in class; fall back to null-ish false if absent, and
+  // the server then derives it from the author name.
   // NB: read the class via getAttribute, never innerHTML. The read-only gate
   // bans the innerHTML token outright, since it cannot tell a read from a write,
   // and it correctly blocked an earlier version of this line.
@@ -106,7 +137,11 @@ function extract(row) {
     author,
     raw_stamp: stamp,
     occurred_at: iso,
+    // A media only or system row has no body. It is STILL a message and is kept:
+    // raw_text carries whatever WhatsApp rendered, so a corpus that claims to be
+    // complete does not quietly lose every photo, voice note and deleted message.
     body: body.slice(0, 20000),
+    raw_text: rawText.slice(0, 40000),
     outgoing,
     quoted,
   };
@@ -133,9 +168,7 @@ function domFingerprint() {
     "idShape": idShape,
     "[data-pre-plain-text]": q(main, "[data-pre-plain-text]"),
     "div[role=row]": q(main, "div[role='row']"),
-    "[role=application]": q(main, "[role='application']"),
     "span.selectable-text": q(main, "span.selectable-text"),
-    "[data-testid=msg-text]": q(main, "[data-testid='msg-text']"),
     "copyable-text": q(main, ".copyable-text"),
     "[data-testid]": q(main, "[data-testid]"),
     "message-out": q(main, '[class*="message-out"]'),
@@ -147,19 +180,66 @@ function scan() {
   health.scans += 1;
   const title = chatTitle();
   if (!title) return;
-  if (title !== lastTitle) { lastTitle = title; }
+  lastTitle = title;
 
-  const rows = messageRows();
-  health.rowsSeen = rows.length;
+  const { container, nodes } = listNodes();
+  if (!container) { health.rowsSeen = 0; health.lastExtractOk = false; return; }
+  attachObserver(container);
 
+  // Scroll position is READ for progress reporting only. Nothing here moves it.
+  const scroller = container.closest("[data-tab]") || container.parentElement;
+  scrollTop = scroller && typeof scroller.scrollTop === "number" ? scroller.scrollTop : -1;
+
+  let divider = "";
+  let prevId = "";
+  let windowTop = true;
+  let seenTop = false;
   const batch = [];
-  for (const row of rows) {
-    const m = extract(row);
-    if (!m || sent.has(m.msg_id)) continue;
-    sent.add(m.msg_id);
-    batch.push({ ...m, chat_title: title });
+  let rowCount = 0;
+
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const row = (node.matches && node.matches("div[data-id]"))
+      ? node
+      : node.querySelector("div[data-id]");
+    const text = (node.innerText || "").trim();
+
+    if (TOP_RE.test(text) && i < 4) seenTop = true;
+
+    if (!row) {
+      if (isSeparator(text)) divider = text;      // date separator, carry it down
+      continue;
+    }
+    rowCount += 1;
+
+    const m = extract(row, text);
+    if (!m) continue;
+
+    // The chain. Rendered windows are contiguous slices of the conversation, so
+    // recording the row directly above turns "did I get everything?" from a
+    // guess into a graph check: every stored predecessor must itself be stored.
+    const prev = windowTop ? "" : prevId;
+    const known = sentPrev.get(m.msg_id);
+    const isNew = known === undefined;
+    const learnedPrev = !isNew && !known && prev;
+    if (isNew || learnedPrev) {
+      sentPrev.set(m.msg_id, prev);
+      batch.push({
+        ...m,
+        chat_title: title,
+        day_divider: divider,
+        prev_msg_id: prev,
+        is_window_top: windowTop,
+        top_of_chat_seen: seenTop,
+      });
+    }
+    prevId = m.msg_id;
+    windowTop = false;
   }
-  health.lastExtractOk = rows.length > 0;
+
+  health.rowsSeen = rowCount;
+  health.lastExtractOk = rowCount > 0;
+  topOfChat = seenTop;
 
   if (batch.length) {
     // The whitelist is enforced server side as well. Sending the title and
@@ -169,6 +249,26 @@ function scan() {
     browser.runtime.sendMessage({ kind: "wa-batch", messages: batch });
     health.forwarded += batch.length;
   }
+}
+
+// A 1.5s poll loses rows when you scroll back fast: the virtualised list can
+// render and discard a whole screen of history between two ticks, and those
+// messages are then simply absent from a corpus that claims to be complete.
+// Observing the list means the scrape is driven by WhatsApp's own rendering
+// instead of by a timer. Observation is a read; nothing is mutated.
+function attachObserver(container) {
+  if (observed === container && observer) return;
+  if (observer) observer.disconnect();
+  observer = new MutationObserver(() => {
+    if (pending) clearTimeout(pending);
+    pending = setTimeout(() => {
+      pending = null;
+      try { scan(); } catch (e) { console.warn("[wa-tap]", e); }
+    }, OBSERVE_DEBOUNCE_MS);
+  });
+  observer.observe(container, { childList: true, subtree: true });
+  observed = container;
+  console.log("[wa-tap] observing message list");
 }
 
 setInterval(() => { try { scan(); } catch (e) { console.warn("[wa-tap]", e); } }, POLL_MS);
@@ -183,7 +283,13 @@ setInterval(() => { try { scan(); } catch (e) { console.warn("[wa-tap]", e); } }
 // injected at all. That distinction is the whole diagnosis, and this way the
 // system reports it instead of a human reading a browser console.
 function beat() {
-  const payload = { ...health, title: lastTitle, dom: domFingerprint() };
+  const payload = {
+    ...health,
+    title: lastTitle,
+    topOfChat,
+    scrollTop: scrollTop < 0 ? 0 : Math.round(scrollTop),
+    dom: domFingerprint(),
+  };
   // sendMessage returns a PROMISE. A rejection here is NOT caught by try/catch,
   // which is exactly why the earlier failure was silent. Catch it explicitly so
   // the reason lands in this page's console.
